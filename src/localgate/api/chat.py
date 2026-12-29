@@ -360,6 +360,7 @@ def _stream_and_record(
                 key,
                 _synthesize_response(
                     reply.text,
+                    reply.reasoning,
                     model,
                     reply.prompt_tokens,
                     reply.completion_tokens,
@@ -390,6 +391,7 @@ def _stream_and_record(
         payload=payload,
         render=lambda chunk: chunk if include_usage else _without_unasked_usage(chunk),
         record=record,
+        collect_reasoning=settings.cache_enabled,
         trailer=_web_trailer(web),
     )
 
@@ -413,6 +415,7 @@ class StreamedReply:
     saw_tool_calls: bool
     #: As the backend sent it, or None if it never did.
     finish_reason: str | None
+    reasoning: str = ""
 
 
 async def relay_stream(
@@ -425,6 +428,7 @@ async def relay_stream(
     payload: dict[str, Any],
     render: Callable[[dict[str, Any]], dict[str, Any] | None],
     record: Callable[[StreamedReply], Coroutine[Any, Any, None]],
+    collect_reasoning: bool = False,
     trailer: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """Relay a backend's chat stream as server-sent events, then ``record`` the reply.
@@ -448,6 +452,7 @@ async def relay_stream(
         try:
             while True:
                 try:
+                    reasoning = ""
                     async for chunk in stream:
                         text = extract_delta(chunk)
                         # A role or an empty delta can precede the first text.
@@ -459,8 +464,11 @@ async def relay_stream(
                         choice = (chunk.get("choices") or [{}])[0]
                         finish_reason = choice.get("finish_reason") or finish_reason
                         delta = choice.get("delta")
-                        if isinstance(delta, dict) and delta.get("tool_calls"):
-                            saw_tool_calls = True
+                        if isinstance(delta, dict):
+                            if delta.get("tool_calls"):
+                                saw_tool_calls = True
+                            if collect_reasoning and isinstance(delta.get("reasoning"), str):
+                                reasoning += delta["reasoning"]
                         if isinstance(chunk.get("usage"), dict):
                             counts = chunk
                         relayed = render(chunk)
@@ -522,6 +530,7 @@ async def relay_stream(
     await record(
         StreamedReply(
             text=assistant_text,
+            reasoning=reasoning,
             prompt_tokens=_reported(
                 counts, "prompt_tokens", count_message_tokens(payload["messages"])
             ),
@@ -649,12 +658,16 @@ def _reported(response: dict[str, Any], field: str, fallback: int) -> int:
 
 def _synthesize_response(
     content: str,
+    reasoning: str,
     model: str,
     prompt_tokens: int,
     completion_tokens: int,
     finish_reason: str | None,
 ) -> dict[str, Any]:
     """Rebuild a non-streamed body from a stream we just relayed, so it can be cached."""
+    message = {"role": "assistant", "content": content}
+    if reasoning:
+        message["reasoning"] = reasoning
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex}",
         "object": "chat.completion",
@@ -663,7 +676,7 @@ def _synthesize_response(
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": content},
+                "message": message,
                 "finish_reason": finish_reason or "stop",
             }
         ],
@@ -698,6 +711,8 @@ def _replay_cached(
     delta: dict[str, Any] = {"role": "assistant"}
     if content is not None:
         delta["content"] = content
+    if message.get("reasoning"):
+        delta["reasoning"] = message["reasoning"]
     if tool_calls:
         delta["tool_calls"] = [
             tc if "index" in tc else {"index": idx, **tc} for idx, tc in enumerate(tool_calls)

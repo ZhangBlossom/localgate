@@ -2,8 +2,12 @@
 estimate otherwise. The chunk that carries them only reaches clients that asked."""
 
 import json
+from collections.abc import Callable
+from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from httpx import AsyncClient
 from sqlalchemy import select
 
 from localgate.api import chat as chat_module
@@ -80,7 +84,45 @@ async def test_a_cached_stream_replays_usage_only_when_requested(
 
     assert (first[-1] == USAGE_CHUNK) is include_usage
     assert (cached[-1] == USAGE_CHUNK) is include_usage
+    assert "reasoning" not in cached[0]["choices"][0]["delta"]
     assert app.state.cache.stats()["hits"] == 1
+
+
+@pytest.mark.parametrize("stream_first", [True, False], ids=["stream", "nonstream"])
+async def test_cached_stream_keeps_reasoning_separate_from_content(
+    app: FastAPI,
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    backend_streams: Callable[[list[dict[str, Any]]], None],
+    stream_first: bool,
+) -> None:
+    app.state.settings.memory_enabled = False
+    app.state.settings.cache_enabled = True
+    body = {"model": "fake-model", "messages": MESSAGES}
+    message = {"role": "assistant", "reasoning": "two parts", "content": "answer"}
+
+    async def chat(_request: dict[str, Any]) -> dict[str, Any]:
+        return {"choices": [{"index": 0, "message": message}]}
+
+    app.state.backend.chat = chat
+    backend_streams(
+        [
+            {"choices": [{"index": 0, "delta": {"reasoning": "two "}}]},
+            {"choices": [{"index": 0, "delta": {"reasoning": "parts", "content": "answer"}}]},
+        ]
+    )
+    first = await client.post(
+        "/v1/chat/completions", headers=auth_headers, json={**body, "stream": stream_first}
+    )
+    assert first.status_code == 200
+
+    cached = await _stream(client, auth_headers)
+    assert app.state.cache.stats()["hits"] == 1
+    assert cached[0]["choices"][0]["delta"] == message
+
+    whole = await client.post("/v1/chat/completions", headers=auth_headers, json=body)
+    assert whole.json()["choices"][0]["message"] == message
+    assert app.state.cache.stats()["hits"] == 2
 
 
 async def test_a_client_that_asked_for_usage_gets_the_chunk(
